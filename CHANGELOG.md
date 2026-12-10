@@ -41,7 +41,7 @@ Fixes from a full security audit. Some defaults change; see "Breaking" below.
   control characters, so a value cannot add script commands.
 - Release publishing runs in the protected `pypi` environment. CI and release
   installs use `uv sync --locked`, the build backend is pinned
-  (`hatchling==1.33.0`), and the lockfile moves certifi to 2026.11.20, which
+  (`hatchling==1.31.0`), and the lockfile moves certifi to 2026.11.20, which
   drops the distrusted emSign roots.
 
 ### Changed
