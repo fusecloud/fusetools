@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import math
+import numbers
 import re
 import time
-from datetime import datetime
+from datetime import date, datetime
+from datetime import time as dt_time
+from decimal import Decimal
 from typing import Any, Optional
 
 # MARK: - Private Helpers
@@ -13,6 +17,124 @@ from typing import Any, Optional
 def _dump_sql(obj: str, filepath: str) -> None:
     with open(filepath, "w") as f:
         f.write(obj)
+
+
+# MARK: - Postgres Timeout Defaults
+
+# A statement waiting on a lock gives up after this long instead of queueing
+# behind another session until the process is killed.
+DEFAULT_PG_LOCK_TIMEOUT_MS = 30_000
+# Long enough for ordinary ETL statements; callers running backfills,
+# migrations or other long work pass a larger value, or None to disable.
+DEFAULT_PG_STATEMENT_TIMEOUT_MS = 600_000
+
+
+# MARK: - _pg_timeout_options
+def _pg_timeout_options(lock_timeout_ms: Optional[int], statement_timeout_ms: Optional[int]) -> str:
+    """
+    Builds the libpq ``options`` string that sets session timeouts at connect time.
+
+    :param lock_timeout_ms: Postgres ``lock_timeout`` in milliseconds; None or 0 disables it.
+    :param statement_timeout_ms: Postgres ``statement_timeout`` in milliseconds; None or 0 disables it.
+    :return: Options string such as ``-c lock_timeout=30000 -c statement_timeout=600000``.
+    """
+    settings = {"lock_timeout": lock_timeout_ms, "statement_timeout": statement_timeout_ms}
+    parts = []
+    for name, value in settings.items():
+        value = value or 0
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError(f"{name} must be a non-negative integer of milliseconds or None, got {value!r}")
+        parts.append(f"-c {name}={value}")
+    return " ".join(parts)
+
+
+# MARK: - _pg_default_sslmode
+def _pg_default_sslmode(host: Optional[str]) -> Optional[str]:
+    """
+    Picks the sslmode used when the caller gives none.
+
+    Remote hosts get ``require``, so a connection never falls back to plaintext.
+    Local hosts and Unix sockets keep the libpq default, because a local server
+    often has no TLS.
+
+    :param host: Postgres host name, IP address or socket directory.
+    :return: ``require`` for a remote host, otherwise None.
+    """
+    if not host or host in ("localhost", "127.0.0.1", "::1") or host.startswith("/"):
+        return None
+    return "require"
+
+
+# MARK: - Postgres SQL Text Helpers
+
+# One identifier: unquoted (letters, digits, _ and $) or double-quoted with "" escapes.
+_PG_IDENT_PART = r'(?:[A-Za-z_][A-Za-z0-9_$]*|"(?:[^"\x00]|"")+")'
+_PG_IDENT_RE = re.compile(rf"^{_PG_IDENT_PART}(?:\.{_PG_IDENT_PART})*$")
+
+
+# MARK: - _pg_ident
+def _pg_ident(name: Any, what: str = "identifier") -> str:
+    """
+    Checks that a table, schema or column name is a plain or double-quoted Postgres identifier.
+
+    Names are checked, not quoted, so unquoted names keep folding to lower case as before.
+
+    :param name: Identifier, optionally dotted (``schema.table``).
+    :param what: What the name is, for the error message.
+    :return: The name, unchanged.
+    """
+    if not isinstance(name, str) or not _PG_IDENT_RE.match(name):
+        raise ValueError(f"Invalid Postgres {what}: {name!r}")
+    return name
+
+
+# MARK: - _pg_ident_list
+def _pg_ident_list(names: str, what: str = "column list") -> str:
+    """
+    Checks a comma-separated list of identifiers, such as an ON CONFLICT target.
+
+    :param names: Comma-separated identifiers.
+    :param what: What the list is, for the error message.
+    :return: The identifiers joined with ``, ``.
+    """
+    if not isinstance(names, str):
+        raise ValueError(f"Invalid Postgres {what}: {names!r}")
+    return ", ".join(_pg_ident(part.strip(), what) for part in names.split(","))
+
+
+# MARK: - _pg_literal
+def _pg_literal(val: Any) -> str:
+    """
+    Renders a Python value as a Postgres literal that cannot end the statement.
+
+    Strings use the escape-string form (``E'...'``), so quotes and backslashes are
+    escaped whatever ``standard_conforming_strings`` is set to.
+
+    :param val: Value to render.
+    :return: SQL literal text.
+    """
+    if val is None:
+        return "NULL"
+    if isinstance(val, bool):
+        return "TRUE" if val else "FALSE"
+    if isinstance(val, numbers.Integral):
+        return str(int(val))
+    if isinstance(val, (numbers.Real, Decimal)):
+        num = float(val)
+        if math.isnan(num):
+            return "'NaN'"
+        if math.isinf(num):
+            return "'Infinity'" if num > 0 else "'-Infinity'"
+        return str(val) if isinstance(val, Decimal) else repr(float(val))
+    if isinstance(val, (bytes, bytearray, memoryview)):
+        return "E'\\\\x" + bytes(val).hex() + "'::bytea"
+    if isinstance(val, (datetime, date, dt_time)):
+        text = val.isoformat()
+    else:
+        text = str(val)
+    if "\x00" in text:
+        raise ValueError("Postgres text cannot contain NUL characters")
+    return "E'" + text.replace("\\", "\\\\").replace("'", "''") + "'"
 
 
 # ═══════════════════════════════════════════════════════════
@@ -33,9 +155,15 @@ class Postgres:
         db: str,
         ssl_str: str = "",
         host: Optional[str] = None,
+        lock_timeout_ms: Optional[int] = DEFAULT_PG_LOCK_TIMEOUT_MS,
+        statement_timeout_ms: Optional[int] = DEFAULT_PG_STATEMENT_TIMEOUT_MS,
+        sslmode: Optional[str] = None,
+        sslrootcert: Optional[str] = None,
     ) -> Any:
         """
         Creates a SQLAlchemy engine for a Postgres database.
+
+        Every pooled connection gets the session timeouts below.
 
         :param usr: Postgres database username.
         :param pwd: Postgres database password.
@@ -43,12 +171,27 @@ class Postgres:
         :param db: Postgres database name.
         :param ssl_str: SSL connection string.
         :param host: Postgres database host.
+        :param lock_timeout_ms: Postgres ``lock_timeout`` in milliseconds (default 30s); None or 0 disables it.
+        :param statement_timeout_ms: Postgres ``statement_timeout`` in milliseconds (default 10min); None or 0 disables it.
+        :param sslmode: libpq sslmode. Default: ``require`` for a remote host, the libpq default for a local one.
+            Ignored when ``ssl_str`` already sets sslmode. Use ``verify-full`` with ``sslrootcert`` to verify the server.
+        :param sslrootcert: Path to the CA certificate that signs the server certificate.
         :return: SQLAlchemy engine object.
         """
         from sqlalchemy import create_engine
 
         host_name = host if host else "localhost"
-        engine = create_engine(f"postgresql://{usr}:{pwd}@{host_name}:{port}/{db}{ssl_str}")
+        connect_args: dict[str, str] = {"options": _pg_timeout_options(lock_timeout_ms, statement_timeout_ms)}
+        if "sslmode" not in ssl_str:
+            mode = sslmode or _pg_default_sslmode(host_name)
+            if mode:
+                connect_args["sslmode"] = mode
+        if sslrootcert:
+            connect_args["sslrootcert"] = sslrootcert
+        engine = create_engine(
+            f"postgresql://{usr}:{pwd}@{host_name}:{port}/{db}{ssl_str}",
+            connect_args=connect_args,
+        )
         return engine
 
     @classmethod
@@ -61,6 +204,10 @@ class Postgres:
         port: Optional[int] = None,
         retries: int = 3,
         retry_delay: int = 5,
+        lock_timeout_ms: Optional[int] = DEFAULT_PG_LOCK_TIMEOUT_MS,
+        statement_timeout_ms: Optional[int] = DEFAULT_PG_STATEMENT_TIMEOUT_MS,
+        sslmode: Optional[str] = None,
+        sslrootcert: Optional[str] = None,
     ) -> tuple[Any, Any]:
         """
         Creates a psycopg2 connection and cursor to a Postgres database with retry logic.
@@ -72,10 +219,22 @@ class Postgres:
         :param port: Postgres database port.
         :param retries: Number of connection retries.
         :param retry_delay: Base delay in seconds between retries (exponential backoff).
+        :param lock_timeout_ms: Postgres ``lock_timeout`` in milliseconds (default 30s); None or 0 disables it.
+        :param statement_timeout_ms: Postgres ``statement_timeout`` in milliseconds (default 10min); None or 0 disables it.
+        :param sslmode: libpq sslmode. Default: ``require`` for a remote host, the libpq default for a local one.
+            Use ``verify-full`` with ``sslrootcert`` to verify the server certificate.
+        :param sslrootcert: Path to the CA certificate that signs the server certificate.
         :return: Tuple of (cursor, connection).
         """
         import psycopg2
 
+        ssl_args: dict[str, str] = {}
+        mode = sslmode or _pg_default_sslmode(host)
+        if mode:
+            ssl_args["sslmode"] = mode
+        if sslrootcert:
+            ssl_args["sslrootcert"] = sslrootcert
+        options = _pg_timeout_options(lock_timeout_ms, statement_timeout_ms)
         last_exc: Optional[Exception] = None
         for attempt in range(retries + 1):
             try:
@@ -90,6 +249,8 @@ class Postgres:
                     keepalives_idle=60,
                     keepalives_interval=15,
                     keepalives_count=5,
+                    options=options,
+                    **ssl_args,
                 )
                 cursor = conn.cursor()
                 return cursor, conn
@@ -272,17 +433,21 @@ class PostgresETL:
     """Postgres-specific ETL operations."""
 
     @classmethod
-    def run_query_pg(cls, conn: Any, sql: str) -> None:
+    def run_query_pg(cls, conn: Any, sql: str, params: Any = None) -> None:
         """
         Executes a SQL statement with a Postgres database connection.
 
         :param conn: Postgres database connection object.
         :param sql: SQL Statement to execute.
+        :param params: Optional values bound to ``%s`` placeholders in ``sql``.
         :return: Elapsed time to execute query.
         """
         rptg_tstart = datetime.now()
         cur = conn.cursor()
-        cur.execute(sql)
+        if params is None:
+            cur.execute(sql)
+        else:
+            cur.execute(sql, params)
         conn.commit()
         rptg_tend = datetime.now()
         tdelta = rptg_tend - rptg_tstart
@@ -299,12 +464,14 @@ class PostgresETL:
         :param tbl_name: Name of Postgres table.
         :return: SQL to run an INSERT statement.
         """
+        columns = ", ".join(_pg_ident(c, "column") for c in col_list)
+        values = ", ".join(_pg_literal(v) for v in val_list)
         sql = f"""
-        INSERT INTO {tbl_name}
+        INSERT INTO {_pg_ident(tbl_name, "table name")}
         (
-            {str(col_list).replace("[", "").replace("]", "").replace("'", "")}
+            {columns}
         ) values (
-            {str(val_list).replace("[", "").replace("]", "")}
+            {values}
         )
         """
         return sql
@@ -326,21 +493,16 @@ class PostgresETL:
         :param constraint_col: Column/value logic to check against for INSERT or UPDATE.
         :return: SQL to run an UPSERT statement.
         """
-        update = ""
-        for idx, col in zip(col_list, val_list):
-            if type(col) in [str]:
-                update = update + idx + f"='{col}',"
-            else:
-                update = update + idx + f"={col},"
-
-        update = update[: update.rfind(",")]
+        columns = [_pg_ident(c, "column") for c in col_list]
+        literals = [_pg_literal(v) for v in val_list]
+        update = ",".join(f"{c}={v}" for c, v in zip(columns, literals))
 
         sql = f"""
-        INSERT INTO {tbl_name}
-        ({str(col_list).replace("[", "").replace("]", "").replace("'", "")})
+        INSERT INTO {_pg_ident(tbl_name, "table name")}
+        ({", ".join(columns)})
         VALUES
-        ({str(val_list).replace("[", "").replace("]", "")})
-        ON CONFLICT ({constraint_col})
+        ({", ".join(literals)})
+        ON CONFLICT ({_pg_ident_list(constraint_col, "conflict target")})
         DO
         UPDATE SET
         {update}
@@ -443,13 +605,15 @@ class PostgresETL:
         import numpy as np
 
         full_tbl = f"{schema_name}.{tbl_name}" if schema_name else tbl_name
+        _pg_ident(full_tbl, "table name")
         df_load = df.replace({np.nan: None})
-        df_columns = list(df_load)
+        df_columns = [_pg_ident(c, "column") for c in df_load]
         columns = ",".join(df_columns)
         values = ",".join(["%s" for _ in df_columns])
         update_cols = ",".join([f"{c}=EXCLUDED.{c}" for c in df_columns if c != constraint_col])
+        conflict = _pg_ident_list(constraint_col, "conflict target")
 
-        insert_stmt = f"INSERT INTO {full_tbl} ({columns}) VALUES ({values}) ON CONFLICT ({constraint_col}) DO UPDATE SET {update_cols}"
+        insert_stmt = f"INSERT INTO {full_tbl} ({columns}) VALUES ({values}) ON CONFLICT ({conflict}) DO UPDATE SET {update_cols}"
 
         rptg_tstart = datetime.now()
         import psycopg2.extras
@@ -485,9 +649,10 @@ class PostgresETL:
         import psycopg2.extras
 
         full_tbl = f"{schema_name}.{tbl_name}" if schema_name else tbl_name
+        _pg_ident(full_tbl, "table name")
         df_load = df.replace({np.nan: None})
         df_load = df_load.round(3)
-        df_columns = list(df_load)
+        df_columns = [_pg_ident(c, "column") for c in df_load]
         columns = ",".join(df_columns)
         values = "VALUES({})".format(",".join(["%s" for _ in df_columns]))
         insert_stmt = "INSERT INTO {} ({}) {}".format(full_tbl, columns, values)
@@ -577,11 +742,12 @@ class PostgresETL:
         :param date_col: Date column to filter on.
         :param date_val: Date value to filter on.
         """
+        tbl = _pg_ident(tbl_name, "table name")
         if date_col and date_val:
-            sql = f"DELETE FROM {tbl_name} WHERE {date_col} = '{date_val}'"
+            sql = f"DELETE FROM {tbl} WHERE {_pg_ident(date_col, 'column')} = %s"
+            cls.run_query_pg(conn=conn, sql=sql, params=(date_val,))
         else:
-            sql = f"DELETE FROM {tbl_name}"
-        cls.run_query_pg(conn=conn, sql=sql)
+            cls.run_query_pg(conn=conn, sql=f"DELETE FROM {tbl}")
 
     @classmethod
     def drop_tbl_pg(cls, tbl_name: str, conn: Any, cursor: Any) -> None:
@@ -759,10 +925,10 @@ class PostgresETL:
 
         df_load = df.replace({np.nan: None})
         df_load = df_load.round(3)
-        df_columns = list(df_load)
+        df_columns = [_pg_ident(c, "column") for c in df_load]
         columns = ",".join(df_columns)
         values = "VALUES({})".format(",".join(["%s" for _ in df_columns]))
-        insert_stmt = "INSERT INTO {} ({}) {}".format(tbl_name, columns, values)
+        insert_stmt = "INSERT INTO {} ({}) {}".format(_pg_ident(tbl_name, "table name"), columns, values)
         if return_statement:
             insert_stmt = insert_stmt + return_statement
         rptg_tstart = datetime.now()
@@ -1272,14 +1438,14 @@ class PostgresETL:
         """
         import pandas as pd
 
-        sql = f"""
+        sql = """
         SELECT column_name, data_type
         FROM information_schema.columns
-        WHERE table_schema = '{schema_name}'
-        AND table_name = '{tbl_name}'
+        WHERE table_schema = %s
+        AND table_name = %s
         ORDER BY ordinal_position
         """
-        return pd.read_sql_query(sql=sql, con=conn)
+        return pd.read_sql_query(sql=sql, con=conn, params=(schema_name, tbl_name))
 
     @classmethod
     def get_pg_tbls(cls, conn: Any, schema_name: str = "public") -> Any:
@@ -1292,13 +1458,13 @@ class PostgresETL:
         """
         import pandas as pd
 
-        sql = f"""
+        sql = """
         SELECT table_name
         FROM information_schema.tables
-        WHERE table_schema = '{schema_name}'
+        WHERE table_schema = %s
         ORDER BY table_name
         """
-        return pd.read_sql_query(sql=sql, con=conn)
+        return pd.read_sql_query(sql=sql, con=conn, params=(schema_name,))
 
     @classmethod
     def alter_column_pg(cls, tbl_name: str, col_name: str, col_type: str, conn: Any, cursor: Any) -> None:

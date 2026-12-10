@@ -31,7 +31,7 @@ jobs:
           version: "latest"
 
       - name: Install dependencies
-        run: uv sync --group dev --group test
+        run: uv sync --locked --group dev --group test
 
       - name: Run lint
         run: uv run ruff check . && uv run ruff format . --diff && uv run mypy fusetools
@@ -60,6 +60,9 @@ jobs:
   publish:
     needs: [build]
     runs-on: ubuntu-latest
+    # Protected environment: its deployment rule allows only master, and the PyPI
+    # trusted publisher is bound to it, so a dispatched branch cannot publish.
+    environment: pypi
     permissions:
       # Trusted publishing — configure at https://pypi.org/manage/account/publishing/
       id-token: write

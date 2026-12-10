@@ -1,10 +1,10 @@
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling==1.33.0"]
 build-backend = "hatchling.build"
 
 [project]
 name = "fusetools"
-version = "1.0.2"
+version = "1.1.0"
 description = "Cloud infrastructure, database ETL, and GSuite utilities"
 readme = "readme.md"
 license = "MIT"
