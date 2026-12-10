@@ -26,6 +26,8 @@ from email.mime.text import MIMEText
 from os.path import splitext
 from typing import Any, Dict, List, Optional, Tuple
 
+from fusetools._safe_paths import safe_join, write_private_file
+
 # https://developers.google.com/gmail/api/auth/scopes
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
@@ -37,6 +39,82 @@ SCOPES = [
     "https://mail.google.com/",
     # 'https://www.googleapis.com/auth/documents.readonly'
 ]
+
+# A Drive file or folder ID: letters, digits, - and _.
+_DRIVE_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+# MARK: - OAuth Token Storage
+
+
+# MARK: - _resolve_scopes
+def _resolve_scopes(scopes: Optional[List[str]]) -> List[str]:
+    if scopes:
+        return scopes
+    if os.environ.get("GSUITE_SCOPES"):
+        return [s.strip() for s in os.environ["GSUITE_SCOPES"].split(",")]
+    return SCOPES
+
+
+# MARK: - _load_user_token
+def _load_user_token(token_path: Optional[str], scopes: List[str], allow_legacy_pickle: bool = False) -> Tuple[Any, bool]:
+    """
+    Loads saved OAuth user credentials from a JSON token file.
+
+    Tokens used to be pickled. Loading a pickle runs any code it holds, so a pickled
+    token is refused unless the caller opts in once to convert it.
+
+    :param token_path: Path of the token file.
+    :param scopes: OAuth scopes of the credentials.
+    :param allow_legacy_pickle: Load a pickled token so it can be saved again as JSON.
+    :return: Tuple of (credentials or None, whether the file was a legacy pickle).
+    """
+    if not token_path or not os.path.exists(token_path):
+        return None, False
+    with open(token_path, "rb") as f:
+        is_pickle = f.read(1) == b"\x80"
+    if is_pickle:
+        if not allow_legacy_pickle:
+            raise ValueError(
+                f"{token_path} is a pickled token, and loading a pickle can run code. "
+                "Delete it and sign in again, or pass allow_legacy_pickle=True once to convert it to JSON."
+            )
+        with open(token_path, "rb") as f:
+            return pickle.load(f), True  # nosec B301 - explicit one-time migration of the caller's own token
+
+    from google.oauth2.credentials import Credentials
+
+    return Credentials.from_authorized_user_file(token_path, scopes), False
+
+
+# MARK: - _authorize_user
+def _authorize_user(cred_path: Optional[str], token_path: str, scopes: List[str], allow_legacy_pickle: bool, port: Optional[int] = None) -> Any:
+    """
+    Returns valid OAuth user credentials: from the token file, refreshed, or from a browser sign-in.
+
+    New or changed credentials are saved as JSON with mode 0600.
+
+    :param cred_path: Path to the OAuth client secrets file.
+    :param token_path: Path of the token file.
+    :param scopes: OAuth scopes.
+    :param allow_legacy_pickle: Convert a pickled token to JSON.
+    :param port: Local port for the sign-in redirect; None uses the library default.
+    :return: Credentials object.
+    """
+    from google.auth.transport.requests import Request
+    from google_auth_oauthlib.flow import InstalledAppFlow
+
+    creds, legacy = _load_user_token(token_path, scopes, allow_legacy_pickle)
+    if creds and creds.valid and not legacy:
+        return creds
+    if not creds or not creds.valid:
+        if creds and creds.expired and creds.refresh_token:
+            creds.refresh(Request())
+        else:
+            flow = InstalledAppFlow.from_client_secrets_file(cred_path, scopes)
+            creds = flow.run_local_server() if port is None else flow.run_local_server(port=port)
+    write_private_file(token_path, creds.to_json())
+    return creds
 
 
 # MARK: - GSheets
@@ -676,6 +754,7 @@ class GSheets:
         col: int,
         credentials: Any,
         req_limit: int = 1,
+        is_formula: bool = False,
     ) -> Optional[Any]:
         """
         Updates a google spreadsheet cell with a value.
@@ -686,16 +765,27 @@ class GSheets:
         :param row: Row of cell to update.
         :param col: Column of cell to update.
         :param credentials: GSuite credentials object.
+        :param is_formula: Write ``val`` as a formula. Default False writes it as a literal
+            number, boolean or text, so text that starts with ``=`` is not evaluated.
         :return: API response.
         """
         from apiclient.discovery import build
 
         service = build("sheets", "v4", credentials=credentials)
 
+        if is_formula:
+            cell_value: Dict[str, Any] = {"formulaValue": val}
+        elif isinstance(val, bool):
+            cell_value = {"boolValue": val}
+        elif isinstance(val, (int, float)):
+            cell_value = {"numberValue": val}
+        else:
+            cell_value = {"stringValue": "" if val is None else str(val)}
+
         data = {
             "requests": {
                 "updateCells": {
-                    "rows": [{"values": [{"userEnteredValue": {"formulaValue": val}}]}],
+                    "rows": [{"values": [{"userEnteredValue": cell_value}]}],
                     "fields": "userEnteredValue",
                     "start": {"sheetId": tab_id, "rowIndex": row, "columnIndex": col},
                 }
@@ -1033,41 +1123,27 @@ class GDrive:
 
     # MARK: - authorize_credentials
     @classmethod
-    def authorize_credentials(cls, cred_path: Optional[str] = None, token_path: Optional[str] = None, scopes: Optional[List[str]] = None) -> Any:
+    def authorize_credentials(
+        cls,
+        cred_path: Optional[str] = None,
+        token_path: Optional[str] = None,
+        scopes: Optional[List[str]] = None,
+        allow_legacy_pickle: bool = False,
+    ) -> Any:
         """
         Creates an authorized credentials object for Google Drive.
 
+        The token is stored as JSON with mode 0600. A token saved as a pickle by an
+        earlier version is refused unless ``allow_legacy_pickle`` is True, which converts it.
+
         :param cred_path: Local path to GSuite credentials object.
-        :param token_path: Local path to GSuite authorization token.
+        :param token_path: Local path to GSuite authorization token. Default ``token.json``.
         :param scopes: Optional list of OAuth scopes. Defaults to module-level SCOPES.
+        :param allow_legacy_pickle: Load a pickled token once and save it again as JSON.
         :return: Authorized credentials object for GSuite.
         """
-        import os
-
-        from google.auth.transport.requests import Request
-        from google_auth_oauthlib.flow import InstalledAppFlow
-
         cred_path = cred_path or os.environ.get("GSUITE_TOKEN_PATH")
-
-        cred_path = cred_path or os.environ.get("GSUITE_TOKEN_PATH")
-
-        creds = None
-        if os.path.exists(token_path):
-            with open(token_path, "rb") as token:
-                creds = pickle.load(token)
-            # If there are no (valid) credentials available, let the user log in.
-        if not creds or not creds.valid:
-            if creds and creds.expired and creds.refresh_token:
-                creds.refresh(Request())
-            else:
-                flow = InstalledAppFlow.from_client_secrets_file(
-                    cred_path, scopes or ([s.strip() for s in os.environ["GSUITE_SCOPES"].split(",")] if os.environ.get("GSUITE_SCOPES") else SCOPES)
-                )
-                creds = flow.run_local_server(port=0)
-                # Save the credentials for the next run
-            with open(token_path, "wb") as token:
-                pickle.dump(creds, token)
-        return creds
+        return _authorize_user(cred_path, token_path or "token.json", _resolve_scopes(scopes), allow_legacy_pickle, port=0)
 
     # MARK: - download_file
     @classmethod
@@ -1127,6 +1203,10 @@ class GDrive:
         import pandas as pd
         from apiclient import discovery
 
+        if folder_id and not _DRIVE_ID_RE.match(folder_id):
+            raise ValueError(f"Invalid Drive folder ID: {folder_id!r}")
+        query = f"'{folder_id}' in parents" if folder_id else None
+
         DRIVE = discovery.build("drive", "v3", credentials=credentials)
 
         res_all = []
@@ -1134,7 +1214,7 @@ class GDrive:
         res = (
             DRIVE.files()
             .list(
-                q="'" + folder_id + "' in parents" if folder_id else None,
+                q=query,
                 pageSize=page_size,
                 fields="nextPageToken, files(id, name)",
             )
@@ -1147,7 +1227,7 @@ class GDrive:
             res = (
                 DRIVE.files()
                 .list(
-                    q="'" + folder_id + "' in parents" if folder_id else None,
+                    q=query,
                     pageSize=page_size,
                     fields="nextPageToken, files(id, name)",
                     pageToken=res["nextPageToken"],
@@ -1449,39 +1529,26 @@ class GMail:
         token_path: Optional[str] = None,
         working_dir: Optional[str] = None,
         scopes: Optional[List[str]] = None,
+        allow_legacy_pickle: bool = False,
     ) -> Any:
         """
         Creates an authenticated service object for GMail.
 
+        The token is stored as JSON with mode 0600. A token saved as a pickle by an
+        earlier version is refused unless ``allow_legacy_pickle`` is True, which converts it.
+
         :param cred_path: Path to Google credentials object.
         :param token_path: Path of authentication token.
-        :param working_dir: Path of working directory to store token if token path not specified.
+        :param working_dir: Directory of the token (``token.json``) when token_path is not given.
+        :param scopes: Optional list of OAuth scopes. Defaults to module-level SCOPES.
+        :param allow_legacy_pickle: Load a pickled token once and save it again as JSON.
         :return: Authenticated service object for GMail
         """
-        import os
-
         from apiclient.discovery import build
-        from google.auth.transport.requests import Request
-        from google_auth_oauthlib.flow import InstalledAppFlow
 
         cred_path = cred_path or os.environ.get("GSUITE_TOKEN_PATH")
-
-        if token_path:
-            if os.path.exists(token_path):
-                with open(token_path, "rb") as token:
-                    creds = pickle.load(token)
-        # If there are no (valid) credentials available, let the user log in.
-        if not creds or not creds.valid:
-            if creds and creds.expired and creds.refresh_token:
-                creds.refresh(Request())
-            else:
-                flow = InstalledAppFlow.from_client_secrets_file(
-                    cred_path, scopes or ([s.strip() for s in os.environ["GSUITE_SCOPES"].split(",")] if os.environ.get("GSUITE_SCOPES") else SCOPES)
-                )
-                creds = flow.run_local_server()
-            # Save the credentials for the next run
-            with open((working_dir or "") + "token.pickle", "wb") as token:
-                pickle.dump(creds, token)
+        token_file = token_path or os.path.join(working_dir or "", "token.json")
+        creds = _authorize_user(cred_path, token_file, _resolve_scopes(scopes), allow_legacy_pickle)
 
         service = build("gmail", "v1", credentials=creds)
         return service
@@ -1849,8 +1916,8 @@ class GMail:
                 if save_memory:
                     file_data_list.append({path: file_data})
                 else:
-                    # save attachment
-                    with open(sav_dir + path, "wb") as f:
+                    # save attachment under its base name, inside sav_dir
+                    with open(safe_join(sav_dir, path), "wb") as f:
                         f.write(file_data)
 
         return file_data_list

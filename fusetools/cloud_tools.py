@@ -11,6 +11,11 @@ from datetime import datetime
 from io import StringIO
 from typing import Any, List, Optional
 
+from fusetools._safe_paths import safe_join
+
+# Upper bound on messages one get_sqs_messages call collects, unless the caller passes another.
+DEFAULT_SQS_MAX_TOTAL = 1000
+
 # MARK: - AWS
 
 
@@ -1845,6 +1850,7 @@ class AWS:
         queue_name: str,
         max_messages: Optional[int] = 10,
         wait_time_seconds: Optional[int] = 5,
+        max_total: Optional[int] = DEFAULT_SQS_MAX_TOTAL,
     ) -> List[str]:
         """
 
@@ -1854,6 +1860,7 @@ class AWS:
         :param region_name:
         :param queue_name:
         :param max_messages:
+        :param max_total: Stop after collecting this many messages (default 1000); None means no limit.
         :return:
         """
         import boto3
@@ -1867,15 +1874,15 @@ class AWS:
 
         queue = sqs_resource.get_queue_by_name(QueueName=queue_name)
 
-        messages_all = []
-        while True:
+        messages_all: List[str] = []
+        while max_total is None or len(messages_all) < max_total:
             messages = queue.receive_messages(MaxNumberOfMessages=max_messages, WaitTimeSeconds=wait_time_seconds)
             if len(messages) == 0:
                 break
             for message in messages:
                 messages_all.append(message.body)
 
-        return messages_all
+        return messages_all if max_total is None else messages_all[:max_total]
 
     @classmethod
     def get_sqs_messages2(
@@ -1886,7 +1893,13 @@ class AWS:
         queue_url: str,
         max_messages: Optional[int] = 10,
         # wait_time_seconds: Optional[int] = 5
+        max_total: Optional[int] = DEFAULT_SQS_MAX_TOTAL,
     ) -> List[Any]:
+        """
+        Receives messages from an SQS queue until it returns none or max_total is reached.
+
+        :param max_total: Stop after collecting this many messages (default 1000); None means no limit.
+        """
         import boto3
 
         # sqs_client = boto3.client('sqs')
@@ -1897,9 +1910,9 @@ class AWS:
             aws_secret_access_key=sec,
         )
 
-        messages = []
+        messages: List[Any] = []
 
-        while True:
+        while max_total is None or len(messages) < max_total:
             resp = sqs_client.receive_message(
                 QueueUrl=queue_url,
                 AttributeNames=["All"],
@@ -1911,7 +1924,7 @@ class AWS:
             except KeyError:
                 break
 
-        return messages
+        return messages if max_total is None else messages[:max_total]
 
     @classmethod
     def send_sqs_messages(
@@ -1976,7 +1989,7 @@ class AWS:
         cf_distribution_addr: str,
         expiration_date: datetime,
         pem_path: str,
-        protocol_schema: str = "http",
+        protocol_schema: str = "https",
     ) -> str:
 
         from botocore.signers import CloudFrontSigner
@@ -2093,8 +2106,8 @@ class GCP:
         :return: Nothing
         """
         for file in obj_list:
-            # Download the file to a destination
-            file.download_to_filename(sav_dir + (str(file).split(",")[-1].replace(">", "").strip()))
+            # Save under the object's base name, inside sav_dir
+            file.download_to_filename(safe_join(sav_dir, file.name))
 
     @classmethod
     def delete_bucket_objects(cls, obj_list: List[Any]) -> None:

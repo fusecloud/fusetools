@@ -204,13 +204,18 @@ class SSH:
         """
         import pexpect
 
+        for value in (local_file_path, target_file_path, target_user, target_ip):
+            if not value or value.startswith("-") or any(c in value for c in "\r\n\x00"):
+                raise ValueError(f"Unsafe scp argument: {value!r}")
+        remote = f"{target_user}@{target_ip}:{target_file_path}"
         if direction == "send":
-            cmd = f"scp -rp {local_file_path} {target_user}@{target_ip}:{target_file_path}"
+            args = ["-rp", "--", local_file_path, remote]
         else:
-            cmd = f"scp -r {target_user}@{target_ip}:{target_file_path} {local_file_path}"
+            args = ["-r", "--", remote, local_file_path]
 
-        child = pexpect.spawn(cmd, encoding="utf-8")
-        child.logfile = sys.stdout
+        child = pexpect.spawn("scp", args=args, encoding="utf-8")
+        # Log only what scp prints, never what is sent to it (the password).
+        child.logfile_read = sys.stdout
         child.expect(".*password:", timeout=None)
         child.sendline(target_pwd)
         child.expect(pexpect.EOF, timeout=None)
@@ -247,25 +252,32 @@ class SFTP:
         """
         winscp_exe = exe_path
 
+        for value in (conn_str, hostkey, src_path, dest_path, file_name, new_file_name or ""):
+            if any(ord(c) < 32 or ord(c) == 127 for c in value):
+                raise ValueError(f"Control characters are not allowed in WinSCP values: {value!r}")
+        if '"' in hostkey or any(c.isspace() for c in conn_str):
+            raise ValueError("conn_str must not contain whitespace and hostkey must not contain quotes")
+
+        def q(path: str) -> str:
+            # WinSCP script quoting: wrap in double quotes, double any embedded quote.
+            return '"' + path.replace('"', '""') + '"'
+
         cmds = ["option batch abort", "option confirm off"]
         connection = "open " + conn_str + '/ -hostkey="' + hostkey + '" -rawsettings ProxyMethod=2 ProxyHost="proxyfarm.xxxxx.com" ProxyPort=xxxxx'
         cmds.append(connection)
 
         if action.lower() == "get":
             if match_all:
-                cmds.append("cd " + src_path)
-                cmds.append("get " + file_name + "*" + " " + dest_path + "\\")
+                cmds.append("cd " + q(src_path))
+                cmds.append("get " + q(file_name + "*") + " " + q(dest_path + "\\"))
             else:
-                getpath = "get " + src_path + "\\" + file_name + " " + dest_path + "\\" + file_name
+                getpath = "get " + q(src_path + "\\" + file_name) + " " + q(dest_path + "\\" + file_name)
                 cmds.append(getpath)
 
         elif action.lower() == "put":
-            if new_file_name:
-                putpath = "put " + src_path + "\\" + file_name + " " + dest_path + "\\" + new_file_name
-                cmds.append(putpath)
-            else:
-                putpath = "put " + src_path + "\\" + file_name + " " + dest_path + "\\" + file_name
-                cmds.append(putpath)
+            target_name = new_file_name or file_name
+            putpath = "put " + q(src_path + "\\" + file_name) + " " + q(dest_path + "\\" + target_name)
+            cmds.append(putpath)
 
         winscp = Popen(
             winscp_exe,
